@@ -1,7 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { BackgroundScene } from './components/BackgroundScene'
 import { SurahList } from './components/SurahList'
-import { RECITERS, ayahAudioUrl, type ReciterId } from './data/reciters'
+import {
+  RECITERS,
+  everyayahAyahUrl,
+  type ReciterId,
+} from './data/reciters'
+import {
+  fetchSurahAudioPlan,
+  timingForAyah,
+  type SurahAudioPlan,
+} from './lib/audioTimings'
 import { mosqueAudio } from './lib/mosqueAudio'
 import {
   fetchChapters,
@@ -25,7 +34,9 @@ export default function App() {
   const [reciter, setReciter] = useState<ReciterId>(saved.reciter)
   const [mode, setMode] = useState<ViewMode>(saved.mode)
   const [text, setText] = useState<TextVisibility>(saved.text)
-  const [mosqueAmbience, setMosqueAmbience] = useState(saved.mosqueAmbience)
+  const [mosqueAmbience, setMosqueAmbience] = useState(
+    saved.mosqueAmbience !== false,
+  )
   const [playing, setPlaying] = useState(false)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -34,12 +45,13 @@ export default function App() {
 
   const playIntent = useRef(false)
   const goNextRef = useRef<() => void>(() => {})
-  const audio = mosqueAudio.element
+  const planRef = useRef<SurahAudioPlan | null>(null)
+  const ayahEndRef = useRef<number | null>(null)
+  const usingSurahRef = useRef(false)
 
   const chapter = chapters.find((c) => c.id === surah)
   const verse = verses.find((v) => v.verseNumber === ayah)
 
-  // Persist
   useEffect(() => {
     savePlaybackState({
       surah,
@@ -51,7 +63,6 @@ export default function App() {
     })
   }, [surah, ayah, reciter, mode, text, mosqueAmbience])
 
-  // Load chapters once
   useEffect(() => {
     let cancelled = false
     fetchChapters()
@@ -67,7 +78,6 @@ export default function App() {
     }
   }, [])
 
-  // Load verses when surah changes
   useEffect(() => {
     let cancelled = false
     setLoading(true)
@@ -89,47 +99,92 @@ export default function App() {
     }
   }, [surah])
 
-  // Audio element event wiring (singleton lives outside React)
   useEffect(() => {
+    mosqueAudio.setEnabled(mosqueAmbience)
+  }, [mosqueAmbience])
+
+  const wireAudioEvents = useCallback(() => {
+    const audio = mosqueAudio.element
     const onCanPlay = () => setAudioReady(true)
     const onPlay = () => setPlaying(true)
     const onPause = () => setPlaying(false)
-    const onEnded = () => goNextRef.current()
+    const onEnded = () => {
+      if (!usingSurahRef.current) goNextRef.current()
+    }
+    const onTimeUpdate = () => {
+      if (!usingSurahRef.current) return
+      const end = ayahEndRef.current
+      if (end == null || !playIntent.current) return
+      if (audio.currentTime >= end - 0.05) {
+        ayahEndRef.current = null
+        goNextRef.current()
+      }
+    }
     audio.addEventListener('canplay', onCanPlay)
     audio.addEventListener('play', onPlay)
     audio.addEventListener('pause', onPause)
     audio.addEventListener('ended', onEnded)
+    audio.addEventListener('timeupdate', onTimeUpdate)
     return () => {
       audio.removeEventListener('canplay', onCanPlay)
       audio.removeEventListener('play', onPlay)
       audio.removeEventListener('pause', onPause)
       audio.removeEventListener('ended', onEnded)
+      audio.removeEventListener('timeupdate', onTimeUpdate)
     }
-  }, [audio])
+  }, [])
 
-  useEffect(() => {
-    mosqueAudio.setEnabled(mosqueAmbience)
-  }, [mosqueAmbience])
+  useEffect(() => wireAudioEvents(), [wireAudioEvents])
 
   const loadAndMaybePlay = useCallback(async () => {
     if (!verse) return
-    const url = ayahAudioUrl(reciter, surah, ayah)
     setAudioReady(false)
-    if (audio.src !== url) {
-      audio.src = url
-      audio.load()
-    }
-    await mosqueAudio.ensureGraph()
-    await mosqueAudio.resume()
-    if (playIntent.current) {
-      try {
+    const meta = RECITERS[reciter]
+
+    try {
+      await mosqueAudio.ensureGraph()
+      const audio = mosqueAudio.element
+      // Re-bind events in case ensureGraph swapped the element
+      // (listeners from effect still on old node — attach essentials here too)
+      usingSurahRef.current = meta.strategy === 'surah-murattal'
+
+      if (meta.strategy === 'surah-murattal') {
+        const plan = await fetchSurahAudioPlan(reciter, surah)
+        planRef.current = plan
+        const timing = timingForAyah(plan, ayah)
+        if (!timing) throw new Error(`No timing for ${surah}:${ayah}`)
+        ayahEndRef.current = timing.endSec
+
+        if (audio.src !== plan.url) {
+          audio.src = plan.url
+          audio.load()
+          await waitCanPlay(audio)
+        }
+        await seekWhenReady(audio, timing.startSec)
+      } else {
+        ayahEndRef.current = null
+        planRef.current = null
+        const folder = meta.everyayahFolder
+        if (!folder) throw new Error('Missing everyayah folder')
+        const url = everyayahAyahUrl(folder, surah, ayah)
+        if (audio.src !== url) {
+          audio.src = url
+          audio.load()
+          await waitCanPlay(audio)
+        }
+      }
+
+      setAudioReady(true)
+      await mosqueAudio.resume()
+      if (playIntent.current) {
         await audio.play()
         setPlaying(true)
-      } catch {
-        setPlaying(false)
       }
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Audio error')
+      setPlaying(false)
     }
-  }, [audio, reciter, surah, ayah, verse])
+  }, [reciter, surah, ayah, verse])
 
   useEffect(() => {
     void loadAndMaybePlay()
@@ -147,6 +202,7 @@ export default function App() {
     } else {
       playIntent.current = false
       setPlaying(false)
+      mosqueAudio.element.pause()
     }
   }, [ayah, chapter, surah])
 
@@ -169,6 +225,7 @@ export default function App() {
   const togglePlay = async () => {
     await mosqueAudio.ensureGraph()
     await mosqueAudio.resume()
+    const audio = mosqueAudio.element
     if (playing) {
       audio.pause()
       playIntent.current = false
@@ -193,7 +250,6 @@ export default function App() {
   const toggleText = (key: keyof TextVisibility) => {
     setText((t) => {
       const next = { ...t, [key]: !t[key] }
-      // Keep at least one language visible
       if (!next.arabic && !next.english && !next.urdu) return t
       return next
     })
@@ -335,8 +391,8 @@ export default function App() {
         </div>
 
         <p className="hint">
-          {audioReady ? 'Streaming' : 'Buffering'} · everyayah.com ·{' '}
-          {RECITERS[reciter].bitrate}
+          {audioReady ? 'Streaming' : 'Buffering'} ·{' '}
+          {RECITERS[reciter].editionLabel}
           {mosqueAmbience ? ' · hall reverb on' : ''}
         </p>
       </section>
@@ -355,4 +411,61 @@ export default function App() {
       />
     </div>
   )
+}
+
+function waitCanPlay(audio: HTMLAudioElement): Promise<void> {
+  if (audio.readyState >= 3) return Promise.resolve()
+  return new Promise((resolve, reject) => {
+    const ok = () => {
+      cleanup()
+      resolve()
+    }
+    const bad = () => {
+      cleanup()
+      reject(new Error('Audio failed to load'))
+    }
+    const cleanup = () => {
+      audio.removeEventListener('canplay', ok)
+      audio.removeEventListener('error', bad)
+    }
+    audio.addEventListener('canplay', ok, { once: true })
+    audio.addEventListener('error', bad, { once: true })
+  })
+}
+
+async function seekWhenReady(audio: HTMLAudioElement, t: number): Promise<void> {
+  if (audio.readyState < 1) {
+    await new Promise<void>((resolve) => {
+      audio.addEventListener('loadedmetadata', () => resolve(), { once: true })
+    })
+  }
+  try {
+    audio.currentTime = t
+  } catch {
+    await new Promise<void>((resolve) => {
+      const onSeek = () => {
+        audio.removeEventListener('loadeddata', onSeek)
+        try {
+          audio.currentTime = t
+        } catch {
+          /* ignore */
+        }
+        resolve()
+      }
+      audio.addEventListener('loadeddata', onSeek, { once: true })
+    })
+  }
+  // Wait briefly for seek to land (Range request)
+  await new Promise<void>((resolve) => {
+    if (Math.abs(audio.currentTime - t) < 1) {
+      resolve()
+      return
+    }
+    const onSeeked = () => {
+      audio.removeEventListener('seeked', onSeeked)
+      resolve()
+    }
+    audio.addEventListener('seeked', onSeeked, { once: true })
+    window.setTimeout(resolve, 1500)
+  })
 }

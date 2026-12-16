@@ -26,4 +26,4 @@ npm run build
 npm run preview
 ```
 
-Audio streams from everyayah.com. Text from api.quran.com. Background stills are remote Unsplash URLs (not bundled).
+Audio streams surah murattal from quranicaudio.com (with qurancdn verse timings) for Al-Shuraim and Al-Dossary — chosen after A/B against user sample clips. Text from api.quran.com. Background stills are remote Unsplash URLs (not bundled). Mosque ambience (WebAudio) is on by default.
