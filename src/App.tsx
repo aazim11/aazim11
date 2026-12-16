@@ -103,6 +103,10 @@ export default function App() {
     mosqueAudio.setEnabled(mosqueAmbience)
   }, [mosqueAmbience])
 
+  useEffect(() => {
+    void mosqueAudio.setProfile(reciter)
+  }, [reciter])
+
   const wireAudioEvents = useCallback(() => {
     const audio = mosqueAudio.element
     const onCanPlay = () => setAudioReady(true)
@@ -143,9 +147,8 @@ export default function App() {
 
     try {
       await mosqueAudio.ensureGraph()
+      await mosqueAudio.setProfile(reciter)
       const audio = mosqueAudio.element
-      // Re-bind events in case ensureGraph swapped the element
-      // (listeners from effect still on old node — attach essentials here too)
       usingSurahRef.current = meta.strategy === 'surah-murattal'
 
       if (meta.strategy === 'surah-murattal') {
